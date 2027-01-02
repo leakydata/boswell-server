@@ -96,7 +96,7 @@ class ServerApp(App):
 
     def _serve(self):
         import uvicorn
-        uvicorn.Server(uvicorn.Config(api.app, host=self.host, port=PORT, log_level="warning")).run()
+        uvicorn.Server(api.uvicorn_config(api.app, host=self.host, port=PORT, log_level="warning")).run()
 
     def _follow(self):
         """Attached: the running server's status, every two seconds (off the screen's thread)."""

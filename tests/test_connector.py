@@ -278,7 +278,10 @@ def test_each_tool_answers(data):
     with pytest.raises(q.Refused):
         q.get_person(db, "Zed")
 
-    assert len(q.recent_conversations(db, days=10000)["conversations"]) == 3
+    # The query caps its window at 31 days. Anchor it to the synthetic October backup.
+    from unittest.mock import patch
+    with patch.object(q.time, 'time', return_value=T + 2 * 86400):
+        assert len(q.recent_conversations(db, days=31)["conversations"]) == 3
     todos = q.list_todos(db)["todos"]
     assert [t["text"] for t in todos] == ["Call the dentist"] and len(q.list_todos(db, True)["todos"]) == 2
     s = q.stats(db, "2026-10-07", "2026-10-08")
@@ -408,6 +411,40 @@ def test_oauth_from_metadata_to_a_tool_call(server):
     oauth.rotate_bearer()
     assert mcp_call(c, t2.json()["access_token"], "list_todos", {})[0] == 401
     assert mcp_call(c, static, "list_todos", {})[0] == 401
+
+
+def test_hermes_cimd_client_is_accepted(server, monkeypatch):
+    import asyncio
+    import httpx
+    from boswell_server.connector import oauth
+
+    url = "https://hermesagent.com/oauth/client-metadata.json"
+    doc = {"client_id": url, "client_name": "Hermes Agent", "redirect_uris": ["http://127.0.0.1:27890/callback"],
+           "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+           "token_endpoint_auth_method": "none"}
+
+    class Response:
+        status_code = 200
+        content = json.dumps(doc).encode()
+        def json(self):
+            return doc
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get(self, requested_url, **kwargs):
+            assert requested_url == url
+            return Response()
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    client = asyncio.run(oauth.Provider()._metadata_document(url))
+    assert client is not None and client.client_id == url
+    response = server.get("/authorize", params={"response_type": "code", "client_id": url,
+                                                "redirect_uri": "http://127.0.0.1:27890/callback", "state": "test-state",
+                                                "code_challenge": "A" * 43, "code_challenge_method": "S256",
+                                                "resource": PUBLIC + "/mcp"})
+    assert response.status_code == 302 and "/approve?request=" in response.headers["location"]
 
 
 def test_muse_is_known_and_goes_back_only_to_meta(server):

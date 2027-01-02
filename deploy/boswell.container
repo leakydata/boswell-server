@@ -1,0 +1,27 @@
+# Install as ~/.config/containers/systemd/boswell.container (rootless Podman Quadlet).
+# Network=host lets the container call services bound to the host's loopback interface.
+# GPU is optional: without AddDevice the container runs on CPU. To pass an NVIDIA GPU
+# (CDI), uncomment AddDevice after installing the NVIDIA Container Toolkit / CDI specs:
+#   AddDevice=nvidia.com/gpu=all
+[Unit]
+Description=Boswell server container
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/boswell-server:latest
+ContainerName=boswell-server
+Network=host
+UserNS=keep-id
+User=%U
+EnvironmentFile=%h/.config/boswell-server.env
+Environment=HOME=/data
+Environment=BOSWELL_SERVER_DATA=/data
+Environment=BOSWELL_SERVER_MODELS=/data/models
+Environment=HF_HOME=/data/models/hf
+Volume=%h/.local/share/boswell-server:/data:Z
+# AddDevice=nvidia.com/gpu=all
+Exec=serve --host 127.0.0.1
+
+[Install]
+WantedBy=default.target

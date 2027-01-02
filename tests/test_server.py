@@ -4,6 +4,77 @@ import importlib
 import pytest
 
 
+def test_warm_skips_local_asr_with_remote_stt(monkeypatch):
+    from boswell_server.pipeline import Engine
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    engine = Engine()
+    loaded = []
+    for name in ("speech", "diarizer", "asr", "voiceprinter"):
+        monkeypatch.setattr(engine, name, lambda *args, name=name: loaded.append(name))
+    engine.warm()
+    assert loaded == ["speech", "diarizer", "voiceprinter"]
+
+
+@pytest.mark.parametrize("setting,enabled", [
+    (None, False), ("0", False), ("false", False),
+    ("1", True), ("true", True), ("YES", True),
+])
+def test_low_vram_opt_in(monkeypatch, setting, enabled):
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+    from boswell_server.pipeline import Engine
+
+    if setting is None:
+        monkeypatch.delenv("BOSWELL_LOW_VRAM", raising=False)
+    else:
+        monkeypatch.setenv("BOSWELL_LOW_VRAM", setting)
+    engine = Engine()
+    model = SimpleNamespace(segmentation_batch_size=32, embedding_batch_size=32, to=lambda device: None)
+    monkeypatch.setitem(sys.modules, "pyannote.audio", SimpleNamespace(
+        Pipeline=SimpleNamespace(from_pretrained=lambda name: model)))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        device=str, cuda=SimpleNamespace(is_available=lambda: True)))
+    pipeline = engine.diarizer()
+    assert pipeline.segmentation_batch_size == pipeline.embedding_batch_size == (2 if enabled else 32)
+
+    configs = []
+    engine._asr = SimpleNamespace(
+        cfg=OmegaConf.create({"decoding": {"greedy": {}}}),
+        change_decoding_strategy=lambda cfg, verbose: configs.append(cfg),
+    )
+    engine._boost(())
+    engine._boost(("example",))
+    expected = [False, False] if enabled else [None, None]
+    assert [c.greedy.get("use_cuda_graph_decoder") for c in configs] == expected
+
+    locked, analyze_blocked = [], []
+    probed = []
+
+    def loader(*args):
+        locked.append(engine.lock.locked())
+        # Analysis takes this same lock; with low-VRAM warm-up holding it, analyze must wait.
+        if enabled and not probed:
+            probed.append(True)
+
+            def rival():
+                analyze_blocked.append(not engine.lock.acquire(blocking=False))
+
+            t = threading.Thread(target=rival)
+            t.start()
+            t.join()
+        return None
+
+    for name in ("speech", "diarizer", "asr", "voiceprinter"):
+        monkeypatch.setattr(engine, name, loader)
+    engine.warm()
+    assert locked == [enabled] * 4
+    assert not engine.lock.locked()
+    if enabled:
+        assert analyze_blocked == [True]
+
+
 def test_words_follow_the_phone():
     from boswell_server.pipeline import words_from_tokens
     w = words_from_tokens([" So", " I", "'", "m", " g", "onna"], [0.5, 0.7, 0.8, 0.9, 1.0, 1.1], 3.0)
@@ -41,6 +112,143 @@ def test_hot_words_include_the_spellings_parakeet_uses():
     assert boost_phrases(["b", "a"]) == boost_phrases(["a", "b"])   # stable: the boosting tree is rebuilt only on change
 
 
+@pytest.mark.parametrize("start,end", [(-0.1, 0.2), (0.4, 0.3), (float("nan"), 0.2), (0.1, 1.1)])
+def test_remote_stt_rejects_invalid_word_timestamps(monkeypatch, start, end):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"words": [{"word": "bad", "start": start, "end": end}]})))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+
+    with pytest.raises(RuntimeError, match="invalid word timestamp"):
+        Engine().transcribe(np.zeros(16_000, dtype=np.float32))
+
+
+def test_remote_stt_uses_word_timestamps(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_MODEL", "test-model")
+    captured = {}
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"segments": [{"words": [{"word": "hello", "start": 0.1, "end": 0.4}]}]}
+
+    def post(url, *, files, data, timeout):
+        captured.update(url=url, files=files, data=data, timeout=timeout)
+        return Response()
+
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=post))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+    engine = Engine()
+    engine.asr = lambda: pytest.fail("remote STT must not load local NeMo")
+
+    hotwords = ("Omi", "L" * 61, *(f"term{i}" for i in range(400)))
+    assert engine.transcribe(np.zeros(16_000, dtype=np.float32), hotwords) == [
+        {"text": "hello", "start": 0.1, "end": 0.4}
+    ]
+    assert captured["url"] == "https://stt.example.test/v1/audio/transcriptions"
+    assert captured["data"]["model"] == "test-model"
+    assert captured["data"]["timestamp_granularities[]"] == "word"
+    prompt_terms = captured["data"]["prompt"].split(", ")
+    assert len(prompt_terms) <= 300 and "L" * 61 not in prompt_terms
+
+
+def test_remote_stt_rejects_responses_without_word_timestamps(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_SEGMENT_FALLBACK", "0")
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"text": "hello", "segments": [{"text": "hello"}]})))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+    with pytest.raises(RuntimeError, match="word-level timestamps"):
+        Engine().transcribe(np.zeros(16_000, dtype=np.float32))
+
+
+def test_remote_stt_can_estimate_word_times_from_segments_when_enabled(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_SEGMENT_FALLBACK", "1")
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"segments": [{"start": 1.0, "end": 3.0, "text": "Ordinary test phrase."}]})))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+
+    engine = Engine()
+    words = engine.transcribe(np.zeros(4 * 16_000, dtype=np.float32))
+
+    assert [word["text"] for word in words] == ["Ordinary", "test", "phrase."]
+    assert words[0]["start"] == 1.0
+    assert words[0]["end"] == pytest.approx(round(1.0 + 2.0 * 8 / 19, 3))
+    assert words[1]["end"] == pytest.approx(round(1.0 + 2.0 * 12 / 19, 3))
+    assert words[-1]["end"] == 3.0
+    assert all(word["start"] <= word["end"] for word in words)
+    assert engine.remote_stt_timing_mode == "segment-estimated"
+
+
+def test_remote_stt_can_estimate_word_times_from_text_when_segments_have_no_timing(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_SEGMENT_FALLBACK", "1")
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {
+            "text": "Ordinary test phrase.", "segments": [{"text": "Ordinary test phrase."}]
+        })))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+
+    engine = Engine()
+    words = engine.transcribe(np.zeros(4 * 16_000, dtype=np.float32))
+
+    assert [word["text"] for word in words] == ["Ordinary", "test", "phrase."]
+    assert words[0]["start"] == 0
+    assert words[0]["end"] == pytest.approx(round(4 * 8 / 19, 3))
+    assert words[1]["end"] == pytest.approx(round(4 * 12 / 19, 3))
+    assert words[-1]["end"] == 4
+    assert engine.remote_stt_timing_mode == "clip-estimated"
+
+
+def test_remote_stt_returns_no_words_for_empty_transcript(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from boswell_server.pipeline import Engine
+
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_SEGMENT_FALLBACK", "1")
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(post=lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"text": "", "segments": []})))
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(
+        write=lambda file, audio, samplerate, format, subtype: file.write(b"wav")))
+
+    assert Engine().transcribe(np.zeros(4 * 16_000, dtype=np.float32)) == []
+
 
 def test_local_status_is_for_this_computer_only():
     from fastapi.testclient import TestClient
@@ -69,12 +277,166 @@ def test_running_tells_a_free_port_from_a_busy_one():
     s.close()
 
 
+def test_forwarded_client_allowlist_requires_a_trusted_proxy():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from boswell_server.cli import _app_with_client_allowlist
+
+    app = FastAPI()
+    app.add_api_route("/health", lambda: {"ok": True})
+    allowed = "192.0.2.1,2001:db8::1"
+
+    # A loopback proxy may pass a single client address through X-Forwarded-For.
+    local_proxy = TestClient(_app_with_client_allowlist(app, allowed), client=("127.0.0.1", 50000))
+    assert local_proxy.get("/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 200
+    assert local_proxy.get("/health", headers={"x-forwarded-for": "2001:db8::1"}).status_code == 200
+    assert local_proxy.get("/health", headers={"x-forwarded-for": "192.0.2.10"}).status_code == 403
+
+    # A direct remote caller cannot spoof an allowed address in the forwarded header.
+    direct = TestClient(_app_with_client_allowlist(app, allowed), client=("192.0.2.10", 50000))
+    assert direct.get("/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 403
+    assert direct.get("/health").status_code == 403
+
+    remote_proxy = TestClient(
+        _app_with_client_allowlist(app, allowed, "192.0.2.10"),
+        client=("192.0.2.10", 50000),
+    )
+    assert remote_proxy.get("/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 200
+
+
+def test_forwarded_client_allowlist_keeps_direct_loopback_access():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from boswell_server.cli import _app_with_client_allowlist
+
+    app = FastAPI()
+    app.add_api_route("/health", lambda: {"ok": True})
+    guarded = _app_with_client_allowlist(app, "192.0.2.1")
+
+    assert TestClient(guarded, client=("127.0.0.1", 50000)).get("/health").status_code == 200
+    assert TestClient(guarded, client=("::1", 50001)).get("/health").status_code == 200
+
+
+def test_allowlist_through_uvicorn_keeps_trusted_proxy_peer():
+    """Uvicorn's default proxy_headers rewrite would turn the proxy peer into the client and 403 allowlisted callers."""
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI, Request
+    from boswell_server import api
+    from boswell_server.cli import _app_with_client_allowlist
+
+    app = FastAPI()
+
+    @app.get("/health")
+    def health(request: Request):
+        return {"peer": request.client.host if request.client else None}
+
+    guarded = _app_with_client_allowlist(app, "192.0.2.1")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    # Default Uvicorn rewrites scope["client"] from X-Forwarded-For for any peer.
+    broken = uvicorn.Server(uvicorn.Config(guarded, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=broken.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.2)
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        broken.should_exit = True
+        raise AssertionError("uvicorn did not start")
+    assert httpx.get(f"http://127.0.0.1:{port}/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 403
+    broken.should_exit = True
+    thread.join(timeout=2)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    config = api.uvicorn_config(guarded, host="127.0.0.1", port=port, log_level="warning")
+    assert config.proxy_headers is False
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.2)
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        raise AssertionError("uvicorn did not start")
+    direct = httpx.get(f"http://127.0.0.1:{port}/health")
+    forwarded = httpx.get(f"http://127.0.0.1:{port}/health", headers={"x-forwarded-for": "192.0.2.1"})
+    server.should_exit = True
+    thread.join(timeout=2)
+    assert direct.status_code == 200 and direct.json()["peer"] == "127.0.0.1"
+    assert forwarded.status_code == 200 and forwarded.json()["peer"] == "127.0.0.1"
+
+
+def test_fetch_models_can_skip_local_asr_for_remote_stt(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from boswell_server import cli
+
+    monkeypatch.setattr(cli, "FILES", {})
+    monkeypatch.setattr(cli, "ARCHIVES", {})
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(
+        snapshot_download=lambda *a, **kw: pytest.fail("local ASR model should not be downloaded")))
+    cli.fetch_models(skip_asr=True)
+
+
+def test_server_url_can_be_set_without_host_tailscale_cli(monkeypatch):
+    from boswell_server import config
+    monkeypatch.setenv("BOSWELL_SERVER_URL", "https://boswell.example.com/")
+    assert config.base_url() == "https://boswell.example.com"
+
+
+def test_engine_uses_cpu_when_cuda_unavailable(monkeypatch):
+    from boswell_server import pipeline
+    monkeypatch.setattr(pipeline, "_cuda", lambda: False)
+    assert pipeline.Engine().provider == "cpu"
+
+
 def test_the_service_runs_serve_from_this_venv(monkeypatch):
     from boswell_server import service
     monkeypatch.setenv("BOSWELL_PORT", "8799")
+    monkeypatch.setenv("BOSWELL_SERVER_URL", "https://boswell.example.com")
+    monkeypatch.setenv("BOSWELL_ALLOWED_CLIENT_IPS", "192.0.2.1")
+    monkeypatch.setenv("BOSWELL_TRUSTED_PROXY_IPS", "192.0.2.2")
+    monkeypatch.setenv("BOSWELL_STT_URL", "https://stt.example.test/v1/audio/transcriptions")
+    monkeypatch.setenv("BOSWELL_STT_MODEL", "test-model")
+    monkeypatch.setenv("BOSWELL_STT_SEGMENT_FALLBACK", "1")
+    monkeypatch.setenv("BOSWELL_LLM_MODEL", "test-ollama-model:latest")
+    monkeypatch.setenv("BOSWELL_LLM_ALLOWED_PRIVATE_HOSTS", "provider.example,provider.lan")
+    monkeypatch.setenv("BOSWELL_ADMIN_TAILSCALE_USERS", "operator@example.test")
+    monkeypatch.setenv("BOSWELL_ADMIN_LAN_CIDRS", "198.51.100.17/32")
     unit = service.unit_text()
     assert "/.venv/bin/boswell-server serve --host 0.0.0.0" in unit and "Restart=on-failure" in unit
     assert '"TORCHINDUCTOR_COMPILE_THREADS=1"' in unit and '"BOSWELL_PORT=8799"' in unit
+    assert '"BOSWELL_SERVER_URL=https://boswell.example.com"' in unit
+    assert '"BOSWELL_ALLOWED_CLIENT_IPS=192.0.2.1"' in unit
+    assert '"BOSWELL_TRUSTED_PROXY_IPS=192.0.2.2"' in unit
+    assert '"BOSWELL_STT_URL=https://stt.example.test/v1/audio/transcriptions"' in unit
+    assert '"BOSWELL_STT_MODEL=test-model"' in unit
+    assert '"BOSWELL_STT_SEGMENT_FALLBACK=1"' in unit
+    assert '"BOSWELL_LLM_MODEL=test-ollama-model:latest"' in unit
+    assert '"BOSWELL_LLM_ALLOWED_PRIVATE_HOSTS=provider.example,provider.lan"' in unit
+    assert '"BOSWELL_ADMIN_TAILSCALE_USERS=operator@example.test"' in unit
+    assert '"BOSWELL_ADMIN_LAN_CIDRS=198.51.100.17/32"' in unit
+
     assert "WantedBy=default.target" in unit
 
 

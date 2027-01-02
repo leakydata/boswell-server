@@ -42,6 +42,24 @@ uv run boswell-server            # the terminal screen: press p to pair a phone
 uv run boswell-server serve      # or headless; then `boswell-server pair` for a code
 ```
 
+The processing dependencies and application run in the image. Persistent state and model caches live in a host directory; the host only needs Podman and networking. The container uses the host network so it can reach services bound to host loopback and so the host's Tailscale Serve can forward to Boswell. Set `BOSWELL_SERVER_URL` to the address the phone should use, since the container doesn't need the host's Tailscale CLI.
+
+```bash
+podman build -t localhost/boswell-server:latest -f Containerfile .
+mkdir -p ~/.config/containers/systemd ~/.local/share/boswell-server
+cp deploy/boswell.env.example ~/.config/boswell-server.env
+# Edit BOSWELL_SERVER_URL in ~/.config/boswell-server.env.
+cp deploy/boswell.container ~/.config/containers/systemd/boswell.container
+systemctl --user daemon-reload
+systemctl --user enable --now boswell.service
+podman exec -it boswell-server hf auth login
+podman exec boswell-server hf download pyannote/speaker-diarization-community-1
+podman exec boswell-server boswell-server fetch-models  # add --skip-asr only with remote STT configured
+systemctl --user restart boswell.service
+```
+
+The Quadlet runs rootless and stores data under `~/.local/share/boswell-server`. GPU access is optional and off by default, so the container runs on CPU unless you pass a device. With the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html) CDI specs installed, uncomment `AddDevice=nvidia.com/gpu=all` in `deploy/boswell.container` (or pass `--device nvidia.com/gpu=all` to `podman run`) and restart the unit. Set `BOSWELL_STT_URL` and `BOSWELL_STT_MODEL` in the environment file before starting to use remote recognition; `BOSWELL_STT_SEGMENT_FALLBACK=1` enables approximate word timing for segment-only providers. `BOSWELL_ALLOWED_CLIENT_IPS` optionally restricts proxied requests to a comma-separated IP allowlist; the client address is trusted only when the request comes from a proxy listed in `BOSWELL_TRUSTED_PROXY_IPS` (loopback by default). Direct loopback callers without a forwarded header stay allowed so the terminal status screen and local `curl` keep working. The container can call a host-local endpoint through its shared host network. `BOSWELL_SERVER_URL` can also be set for the non-container service.
+
 ### In the background
 
 ```bash
@@ -52,7 +70,7 @@ uv run boswell-server uninstall-service   # stops it and removes it
 `install-service` writes `~/.config/systemd/user/boswell-server.service` (this checkout's
 `.venv/bin/boswell-server serve`), enables and starts it, and turns on lingering
 (`loginctl enable-linger`) so it runs from boot without anyone logging in. `BOSWELL_PORT`,
-`BOSWELL_SERVER_DATA` and `BOSWELL_SERVER_MODELS`, if set, go into the unit. If the port is
+`BOSWELL_SERVER_URL`, `BOSWELL_SERVER_DATA` and `BOSWELL_SERVER_MODELS`, if set, go into the unit. If the port is
 already taken (say, by a server in a terminal), it's enabled but not started: stop the other one,
 then `systemctl --user start boswell-server`. Its log: `journalctl --user -u boswell-server -f`.
 `doctor` says whether it's installed and running.
@@ -70,6 +88,30 @@ pyannote's diarization model is gated on Hugging Face: accept its terms and run
 `huggingface-cli login` once. [Tailscale](https://tailscale.com) on this computer and the
 phone lets the phone reach it from anywhere.
 
+### Optional: smaller GPUs
+
+If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`
+(`true` or `yes` also enable it). For an installed service, set `BOSWELL_LOW_VRAM=1`
+in its environment and restart it. This sets pyannote's segmentation and embedding
+batches to 2, disables NeMo decoder CUDA graphs, and keeps warm-up and clip analysis
+from loading models at the same time. Clips may take longer, especially during
+startup. Unset the variable or set it to `0` and restart to restore the defaults.
+No model changes or phone re-pairing are needed.
+
+### Optional remote speech recognition
+
+Set `BOSWELL_STT_URL` to use an OpenAI-compatible `/v1/audio/transcriptions` endpoint instead of loading Boswell's local NeMo ASR model. `BOSWELL_STT_MODEL` selects the model (default: `parakeet-tdt-v3:0.6b`). By default, the provider must return word-level timestamps in `verbose_json`; responses without them are rejected. For providers that return only segment timestamps, set `BOSWELL_STT_SEGMENT_FALLBACK=1` to estimate word boundaries in proportion to each word's character count. These estimates are approximate, not forced alignment, and Boswell marks them in the engine description. The rest of the pipeline stays on this computer.
+
+For a local OpenAI-compatible speech-recognition endpoint, adjust the URL and model name for your provider:
+
+```bash
+export BOSWELL_STT_URL=http://127.0.0.1:8000/v1/audio/transcriptions
+export BOSWELL_STT_MODEL=your-model
+export BOSWELL_STT_SEGMENT_FALLBACK=1
+```
+
+Set these before `install-service` so systemd receives them; rerun `install-service` to update an existing unit. With `BOSWELL_STT_URL` unset, existing local transcription is unchanged. A configured endpoint receives Omi audio, so use only a provider you trust; loopback keeps this example on the same computer.
+
 ### HTTPS
 
 ```bash
@@ -83,22 +125,57 @@ moves to it by itself.
 
 ### AI on this computer
 
-The phone's assistant (questions, titles and summaries, briefs, the listening watcher) can run
-here instead of on OpenRouter: Device → Assistant → Where the AI runs → Home server. The server
-passes those requests to [Ollama](https://ollama.com) (`POST /v1/chat/completions`, the same
-format OpenRouter speaks), free, and nothing leaves the house. Web searches still go to
-OpenRouter. Measured beside the speech models on a 24 GB RTX 4090:
+The phone's assistant (questions, titles and summaries, briefs, the listening watcher) can use the Home server instead of OpenRouter: Device → Assistant → Where the AI runs → Home server. By default, the server sends requests to local [Ollama](https://ollama.com), using the same OpenAI-style chat-completions format the phone already speaks. The web console can also select any provider that implements OpenAI-compatible `/v1/chat/completions`; its existing Home server selection does not change.
 
-| Model | On the GPU | Per tool call | Right tool calls | Titles as JSON |
-|---|---|---|---|---|
-| **gemma4:e4b**, thinking off (default) | all, about 5 GB | 0.2–2 s | 15/15 | 6/6 |
-| gemma4:e4b, thinking on | all | 1–4 s | 14/15 | 0/6 (thinking used up the answer) |
-| gpt-oss:20b | 24% | 4–12 s | 10/10 | 4/4 |
-| qwen3.6:27b | 28% | 24–98 s | 3/3 | |
+For Ollama, the console can list models already installed on that server. For an OpenAI-compatible provider, enter its API base URL (for example, `https://provider.example/v1`) and optional API key, then **Load model IDs** before saving; this queries the draft provider settings without changing the saved configuration. If a provider does not expose `/models`, enter its exact model ID manually. No model is downloaded by the console. The provider must support the chat-completions and tool-call format used by the phone.
 
-Settings: `BOSWELL_LLM_MODEL` (default `gemma4:e4b`), `BOSWELL_LLM_THINK` (`none`),
-`BOSWELL_LLM_KEEP_ALIVE` (how long the model stays loaded after an answer, `10m`),
-`BOSWELL_OLLAMA` (`http://127.0.0.1:11434`).
+The API key is stored in the owner's server-data settings file with owner-only permissions. It is not sent back to the browser or written to logs. An empty key input keeps the existing key only when the provider and base URL are unchanged; changing provider/URL clears the old key unless a new one is entered. Use HTTPS for non-loopback provider URLs; plain HTTP is allowed only for loopback. By default, remote providers must resolve only to globally routable addresses. To use a self-hosted provider on a private network, set `BOSWELL_LLM_ALLOWED_PRIVATE_HOSTS` to a comma-separated list of exact trusted hostnames or IPs in the server environment; the server pins each request to the resolved address to prevent DNS rebinding. Keep that allowlist narrow. A remote provider receives the phone's assistant prompts, conversation context, and tool definitions, so that data leaves the server. Web searches still use OpenRouter's own integration.
+
+The default remains local Ollama (`gemma4:e4b`). `BOSWELL_LLM_MODEL` remains an environment-controlled Ollama model and makes the console read-only. If it is unset, the console's provider choice applies immediately to new chat requests. Tool-call support, output quality, memory use, speed and provider costs vary.
+
+For a foreground server, set the model on the command:
+
+```bash
+BOSWELL_LLM_MODEL='your-installed-ollama-model' uv run boswell-server serve
+```
+
+For the native systemd user service, use the same prefix with `install-service` instead of `serve`:
+
+```bash
+BOSWELL_LLM_MODEL='your-installed-ollama-model' uv run boswell-server install-service
+```
+
+If that service was already running, restart it to apply the new setting:
+
+```bash
+systemctl --user restart boswell-server.service
+```
+
+For the container deployment, put `BOSWELL_LLM_MODEL=your-installed-ollama-model` in `~/.config/boswell-server.env` and restart `boswell.service`. Leave the variable unset to keep the default or permit console-managed provider settings.
+
+## Web console
+
+The private operator console is served at `/admin`; local access is `http://127.0.0.1:8765/admin`. It shows server readiness, GPU status, Home AI status, the 20 newest in-memory analysis records, and the 30 newest event lines. It refreshes every five seconds. Device and recording labels may appear in those records, so treat every remote console route as administrative access.
+
+The console changes only the server-side Home AI provider. Ollama model IDs come from its installed-model catalog; OpenAI-compatible providers can supply IDs through `/models`, with manual entry available when that endpoint is unsupported. The API key is optional, stored only in `BOSWELL_SERVER_DATA/webui-settings.json` with owner-only permissions, and never returned to the browser. A non-empty `BOSWELL_LLM_MODEL` environment value remains authoritative for Ollama and makes the console read-only. “Use deployment default” clears the console-managed provider and key.
+
+### Tailscale access
+
+You can add `/admin` to an existing Tailscale Serve HTTPS entry point. First inspect `tailscale serve status --json`; preserve the current connector and all other handlers. Do not enable Tailscale Funnel. Set `BOSWELL_ADMIN_TAILSCALE_USERS` to a comma-separated list of exact Tailscale login identities allowed to use the console. An empty or unset value disables tailnet console access. Requests are accepted only when the app sees the local Serve proxy and an allowlisted `Tailscale-User-Login` identity.
+
+After confirming the installed Tailscale CLI supports adding this path without replacing the existing Serve configuration, adapt this template using the existing HTTPS listener port and Boswell port:
+
+```bash
+tailscale serve --https="$SERVE_HTTPS_PORT" --set-path=/admin "http://127.0.0.1:${BOSWELL_PORT:-8765}"
+```
+
+Then inspect `tailscale serve status --json` again and verify both the connector and `/admin` handlers remain present. Check the page as an allowlisted user and confirm an unallowlisted user receives HTTP 403. The existing optional `BOSWELL_ALLOWED_CLIENT_IPS` filter still applies to proxied requests.
+
+### Optional LAN access
+
+LAN console access is off unless `BOSWELL_ADMIN_LAN_CIDRS` contains one or more client CIDRs. Use an operator-managed LAN-facing **HTTPS reverse proxy** that forwards only `/admin` to the server’s existing loopback listener, overwrites `X-Forwarded-For` with exactly one client IP, sets `X-Forwarded-Proto: https`, preserves the browser’s `Host` header, and **strips all incoming `Tailscale-User-*` headers**. This last step prevents a LAN client from impersonating an allowlisted Tailscale user when the proxy connects over loopback. Add only the proxy’s immediate peer IP to `BOSWELL_TRUSTED_PROXY_IPS`; allow only intended client addresses in `BOSWELL_ADMIN_LAN_CIDRS` (prefer a single-client `/32` or `/128`). The app rejects requests unless the proxy, HTTPS, and client-CIDR checks all pass. The existing optional `BOSWELL_ALLOWED_CLIENT_IPS` filter may further restrict these clients.
+
+Do not expose the backend directly on the LAN, add a firewall rule, or enable LAN access without that trusted HTTPS proxy. If no suitable proxy is already configured, leave `BOSWELL_ADMIN_LAN_CIDRS` empty; LAN access stays disabled. For a native systemd service, set the two admin variables in the environment before running `install-service` (rerun it to update an existing unit). For the container, set them in the environment file and restart the service.
 
 ### Spotting TV, video and radio
 
@@ -151,8 +228,9 @@ matches the voiceprints against its own people.
 
 ## The connector (an AI assistant reads your lifelog)
 
-A separate, **read-only** [MCP](https://modelcontextprotocol.io) server that lets an AI assistant in
-the cloud, such as Meta's Muse, read what Boswell has recorded. Muse runs in Meta's cloud, so with the
+A separate [MCP](https://modelcontextprotocol.io) server with **read-only tools** that lets an AI assistant in
+the cloud, such as Meta's Muse, read what Boswell has recorded. Backups are mounted read-only; a separate
+writable directory holds the connector's index, OAuth state, and audit log. Muse runs in Meta's cloud, so with the
 connector on, your transcripts leave the house for Meta every time Muse asks for them. It runs as its
 own process on `127.0.0.1:8770`, apart from the phone's server, and is public only while Tailscale
 Funnel passes it on.
@@ -187,6 +265,23 @@ token** instead. Five wrong passphrases from one address lock it out for 15 minu
 anywhere in an hour lock out everyone until the hour is up. Requests are rate-limited and kept small.
 Every tool call is written to an audit log: when, from where, which tool and arguments, and how much
 came back.
+
+**Connecting Hermes Agent.** Hermes uses the client-ID metadata document at
+`https://hermesagent.com/oauth/client-metadata.json`. The connector allows that exact HTTPS host in
+its client-metadata host allowlist, fetches the document without following redirects, and verifies
+that its `client_id` matches the requested identifier. Keep this allowlist explicit; do not fetch
+arbitrary client-provided metadata URLs.
+
+Add the connector in Hermes using its URL as reachable from the Hermes runtime:
+
+```bash
+hermes mcp add boswell --url https://<connector-host>/mcp --auth oauth
+```
+
+Approve the request on Boswell's approval page with the local passphrase. For headless or
+containerized Hermes clients, the browser must be able to reach the authorization endpoint and the
+OAuth loopback callback must return to Hermes. If a secure SSH tunnel is used, constrain forwarding
+to the required loopback destinations instead of exposing the connector or callback publicly.
 
 ```bash
 uv run boswell-server connector install-service    # systemd user service boswell-connector, on 127.0.0.1:8770

@@ -61,4 +61,4 @@ def https_url() -> str | None:
 
 
 def base_url() -> str:
-    return https_url() or f"http://{tailscale_name() or 'localhost'}:{PORT}"
+    return os.environ.get("BOSWELL_SERVER_URL", "").rstrip("/") or https_url() or f"http://{tailscale_name() or 'localhost'}:{PORT}"

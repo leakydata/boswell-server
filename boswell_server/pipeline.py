@@ -17,6 +17,7 @@ Each step mirrors a phone function, named in its docstring.
 import os
 import threading
 import time
+from contextlib import nullcontext
 
 import numpy as np
 
@@ -166,12 +167,17 @@ class SpeechHelper:
         return value
 
 class Engine:
-    """The models, loaded once. One recording at a time on the GPU."""
+    """The server processes audio in order using whichever GPU is available, or the CPU when no CUDA GPU is available."""
 
-    def __init__(self, asr_threads: int = 8, provider: str = "cuda"):
+    def __init__(self, asr_threads: int = 8, provider: str | None = None):
         self.lock = threading.Lock()
-        self.provider = provider   # sherpa-onnx's CUDA build runs Parakeet and CED on the GPU
+        self.low_vram = os.getenv("BOSWELL_LOW_VRAM", "").lower() in {"1", "true", "yes"}
+        self.provider = provider or ("cuda" if _cuda() else "cpu")   # sherpa-onnx uses CPU when CUDA isn't available
         self.asr_threads = asr_threads
+        self.remote_stt_url = os.getenv("BOSWELL_STT_URL")
+        self.remote_stt_model = os.getenv("BOSWELL_STT_MODEL", "parakeet-tdt-v3:0.6b")
+        self.remote_stt_segment_fallback = os.getenv("BOSWELL_STT_SEGMENT_FALLBACK", "").lower() in {"1", "true", "yes"}
+        self.remote_stt_timing_mode = "word"
         self._diar = self._asr = self._helper = None
         self._vp = {}
 
@@ -185,6 +191,8 @@ class Engine:
             # community-1 over 3.1, measured on stitched Omi conversations (tools/diar_bench.py): DER 31.1% vs
             # 36.1%, the right number of speakers in 53 of 80 vs 38, at the same speed. CC-BY-4.0.
             p = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1")
+            if self.low_vram:
+                p.segmentation_batch_size = p.embedding_batch_size = 2
             p.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
             self._diar = p
         return self._diar
@@ -220,6 +228,9 @@ class Engine:
         cfg = copy.deepcopy(m.cfg.decoding)
         with open_dict(cfg):
             cfg.strategy = "greedy_batch"
+            if self.low_vram:
+                # Avoid retaining CUDA graph buffers alongside the diarizer.
+                cfg.greedy.use_cuda_graph_decoder = False
             if phrases:
                 # alpha 0.5: measured on Omi recordings, names came out right more often ("Lindsay" ->
                 # "Lindsey", 3 -> 10 of 10) with no insertions of boosted words where none were said.
@@ -244,9 +255,13 @@ class Engine:
         return self._vp[model_id]
 
     def warm(self, voice_models=("wespeaker-resnet34-lm",)):
-        self.speech(); self.diarizer(); self.asr()
-        for m in voice_models:
-            self.voiceprinter(m)
+        # Avoid loading a second copy if the phone sends audio during warm-up.
+        with self.lock if self.low_vram else nullcontext():
+            self.speech(); self.diarizer()
+            if not self.remote_stt_url:
+                self.asr()
+            for m in voice_models:
+                self.voiceprinter(m)
 
     # ------------------------------------------------------------ steps
 
@@ -262,6 +277,87 @@ class Engine:
         return [sorted(t) for t in ordered]
 
     def transcribe(self, audio, hotwords=()):
+        if self.remote_stt_url:
+            import io
+            import httpx
+            import soundfile
+
+            wav = io.BytesIO()
+            soundfile.write(wav, audio, SR, format="WAV", subtype="PCM_16")
+            data = {"model": self.remote_stt_model, "response_format": "verbose_json",
+                    "timestamp_granularities[]": "word"}
+            if hotwords:
+                data["prompt"] = ", ".join(boost_phrases(hotwords)[:MAX_HOTWORDS])
+            response = httpx.post(
+                self.remote_stt_url,
+                files={"file": ("audio.wav", wav.getvalue(), "audio/wav")},
+                data=data,
+                timeout=300,
+            )
+            response.raise_for_status()
+            result = response.json()
+            words = result.get("words") or [
+                word for segment in result.get("segments", []) for word in segment.get("words", [])
+            ]
+            self.remote_stt_timing_mode = "word"
+            if not words and self.remote_stt_segment_fallback:
+                words = []
+                for segment in result.get("segments", []):
+                    tokens = str(segment.get("text", "")).split()
+                    if not tokens:
+                        continue
+                    try:
+                        start, end = float(segment["start"]), float(segment["end"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not np.isfinite(start) or not np.isfinite(end) or start < 0 or end < start or end > len(audio) / SR:
+                        continue
+                    total = sum(len(token) for token in tokens)
+                    used, cursor = 0, start
+                    for i, token in enumerate(tokens):
+                        used += len(token)
+                        nxt = end if i == len(tokens) - 1 else start + (end - start) * used / total
+                        words.append({"word": token, "start": cursor, "end": nxt})
+                        cursor = nxt
+                if words:
+                    self.remote_stt_timing_mode = "segment-estimated"
+                else:
+                    text = result.get("text") or " ".join(
+                        str(segment.get("text", "")) for segment in result.get("segments", [])
+                    )
+                    tokens = str(text).split()
+                    if tokens and len(audio):
+                        duration = len(audio) / SR
+                        total = sum(len(token) for token in tokens)
+                        used, cursor = 0, 0.0
+                        for i, token in enumerate(tokens):
+                            used += len(token)
+                            nxt = duration if i == len(tokens) - 1 else duration * used / total
+                            words.append({"word": token, "start": cursor, "end": nxt})
+                            cursor = nxt
+                        self.remote_stt_timing_mode = "clip-estimated"
+            if not words:
+                transcript = str(result.get("text") or "").strip() or " ".join(
+                    str(segment.get("text", "")).strip() for segment in result.get("segments", [])
+                ).strip()
+                if not transcript:
+                    return []
+                raise RuntimeError("remote STT response did not include word-level timestamps")
+            output = []
+            duration = len(audio) / SR
+            for word in words:
+                text = str(word.get("word", word.get("text", ""))).strip()
+                if not text:
+                    continue
+                try:
+                    start, end = float(word["start"]), float(word["end"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError("remote STT response contains an invalid word timestamp") from exc
+                if not np.isfinite(start) or not np.isfinite(end) or start < 0 or end < start or end > duration:
+                    raise RuntimeError("remote STT response contains an invalid word timestamp")
+                output.append({"text": text, "start": round(start, 3), "end": round(end, 3)})
+            return output
+
         m = self.asr()
         self._boost(boost_phrases(hotwords))
         h = m.transcribe([audio], timestamps=True, verbose=False, batch_size=1)[0]
@@ -334,6 +430,9 @@ class Engine:
                     vp = self.voiceprint(clip, voice_model)
                 out.append({"index": i, "turns": [{"start": round(s, 3), "end": round(e, 3)} for s, e in turns],
                             "seconds": round(secs, 3), "voiceprint": vp, "snr_db": round(snr_db(audio, turns), 2)})
+        timing = {"segment-estimated": ", segment timing estimated", "clip-estimated": ", clip timing estimated"}.get(self.remote_stt_timing_mode, "")
+        asr = (f"{self.remote_stt_model} (remote{timing})" if self.remote_stt_url else
+               f"parakeet-tdt-0.6b-v3 (home{', ' + str(len(hotwords)) + ' hot words' if hotwords else ''})")
         return {"speech": round(speech, 3), "words": words, "speakers": out, "sounds": sounds,
-                "engine": f"parakeet-tdt-0.6b-v3 (home{', ' + str(len(hotwords)) + ' hot words' if hotwords else ''}) + pyannote-community-1 (home) + {voice_model} + ced-mini",
+                "engine": f"{asr} + pyannote-community-1 (home) + {voice_model} + ced-mini",
                 "voice_model": voice_model, "ms": int((time.time() - t0) * 1000)}

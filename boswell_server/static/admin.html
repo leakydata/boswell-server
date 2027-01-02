@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Boswell Server · Operator Console</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101b2a; color: #e7edf1; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; }
+    header, main { width: min(100% - 2rem, 1040px); margin-inline: auto; }
+    header { padding: 2rem 0 1rem; border-bottom: 1px solid #314154; }
+    .eyebrow, small, .muted { color: #aab8c4; }
+    .eyebrow { letter-spacing: .12em; font-size: .75rem; text-transform: uppercase; }
+    h1 { margin: .35rem 0; font-size: clamp(1.8rem, 4vw, 2.7rem); }
+    h2 { margin: 0 0 1rem; font-size: 1.05rem; }
+    main { padding: 1rem 0 2.5rem; display: grid; gap: 1rem; }
+    section { background: #17283a; border: 1px solid #314154; border-radius: .7rem; padding: 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .8rem; }
+    .metric { padding: .8rem; border-left: 3px solid #3b9c9a; background: #122132; min-width: 0; }
+    .metric strong { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
+    .accent { color: #e5a45d; }
+    form { display: flex; flex-wrap: wrap; gap: .6rem; align-items: end; }
+    label { display: grid; gap: .35rem; flex: 1 1 260px; }
+    select, input, button { min-height: 2.6rem; border: 1px solid #6c8195; border-radius: .35rem; padding: .5rem .7rem; font: inherit; color: inherit; background: #101b2a; }
+    button { cursor: pointer; background: #245c63; border-color: #3b9c9a; }
+    button.secondary { background: transparent; border-color: #6c8195; }
+    button:disabled, select:disabled, input:disabled { opacity: .55; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid #e5a45d; outline-offset: 2px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    th, td { text-align: left; padding: .55rem .45rem; border-bottom: 1px solid #314154; }
+    th { color: #aab8c4; font-weight: 600; }
+    #event-log { margin: 0; max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: .82rem/1.5 ui-monospace, monospace; }
+    @media (max-width: 540px) { header, main { width: min(100% - 1rem, 1040px); } section { padding: .8rem; } }
+  </style>
+</head>
+<body>
+  <header>
+    <p class="eyebrow">Private operator console</p>
+    <h1>Boswell Server</h1>
+    <p class="muted">Status, recent work, and the server-side Home AI model.</p>
+  </header>
+  <main>
+    <section aria-labelledby="service-heading">
+      <h2 id="service-heading">Server</h2>
+      <div class="grid">
+        <div class="metric"><small>Readiness</small><strong id="ready" aria-live="polite">Loading…</strong></div>
+        <div class="metric"><small>Version</small><strong id="version">—</strong></div>
+        <div class="metric"><small>GPU</small><strong id="gpu">—</strong></div>
+        <div class="metric"><small>Home AI</small><strong id="ai-status">Loading…</strong></div>
+      </div>
+    </section>
+    <section aria-labelledby="model-heading">
+      <h2 id="model-heading">Home AI provider</h2>
+      <p class="muted">Choose local Ollama or an OpenAI-compatible chat provider. This data is sent to the selected provider when remote mode is active: phone prompts, conversation context, and tool definitions. Use one you trust.</p>
+      <form id="provider-form">
+        <label for="provider">Provider
+          <select id="provider" name="provider">
+            <option value="ollama">Ollama on this server</option>
+            <option value="openai-compatible">OpenAI-compatible API</option>
+          </select>
+        </label>
+        <label for="provider-url">API base URL
+          <input id="provider-url" name="base_url" type="url" placeholder="https://api.example/v1" autocomplete="url">
+        </label>
+        <label for="provider-model">Model ID
+          <input id="provider-model" name="model" list="provider-model-ids" placeholder="e.g. model-name" required>
+          <datalist id="provider-model-ids"></datalist>
+        </label>
+        <label for="provider-key">API key (optional)
+          <input id="provider-key" name="api_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved key">
+        </label>
+        <button id="save-provider" type="submit">Save provider</button>
+        <button id="load-models" class="secondary" type="button">Load model IDs</button>
+        <button id="reset-provider" class="secondary" type="button">Use deployment default</button>
+        <label style="display:flex;align-items:center;gap:.5rem;margin-top:.75rem;flex:none">
+          <input id="clear-provider-key" type="checkbox" style="min-height:auto">
+          Clear saved API key
+        </label>
+      </form>
+      <p id="provider-note" class="muted" aria-live="polite">Loading settings…</p>
+    </section>
+    <section aria-labelledby="jobs-heading">
+      <h2 id="jobs-heading">Recent analysis</h2>
+      <div class="table-wrap">
+        <table>
+          <caption class="muted">Latest 20 records held in memory by the server</caption>
+          <thead><tr><th scope="col">Time</th><th scope="col">Device</th><th scope="col">Recording</th><th scope="col">Audio</th><th scope="col">Time taken</th><th scope="col">Words</th><th scope="col">Speakers</th></tr></thead>
+          <tbody id="recent-jobs"><tr><td colspan="7">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <section aria-labelledby="events-heading">
+      <h2 id="events-heading">Recent events</h2>
+      <pre id="event-log" aria-live="polite">Loading…</pre>
+    </section>
+    <p id="refresh-state" class="muted" aria-live="polite">Refreshing every five seconds.</p>
+  </main>
+  <script>
+    const byId = (id) => document.getElementById(id);
+    let refreshing = false;
+    let providerDirty = false;
+    let latestSettings = null;
+
+    async function getJson(path, options = {}) {
+      const response = await fetch(path, { cache: "no-store", ...options });
+      let data = {};
+      try { data = await response.json(); } catch (_) {}
+      if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+      return data;
+    }
+
+    function setText(id, value) {
+      byId(id).textContent = value == null || value === "" ? "—" : String(value);
+    }
+
+    function renderJobs(jobs) {
+      const body = byId("recent-jobs");
+      body.replaceChildren();
+      for (const job of [...(jobs || [])].slice(-20).reverse()) {
+        const row = document.createElement("tr");
+        const values = [new Date(job.at * 1000).toLocaleTimeString(), job.phone, job.clip || "—", `${job.seconds} s`, `${job.ms} ms`, job.words, job.speakers];
+        for (const value of values) {
+          const cell = document.createElement("td");
+          cell.textContent = String(value ?? "—");
+          row.append(cell);
+        }
+        body.append(row);
+      }
+      if (!body.childElementCount) {
+        const row = document.createElement("tr");
+        const cell = document.createElement("td");
+        cell.colSpan = 7;
+        cell.textContent = "No analysis records yet.";
+        row.append(cell);
+        body.append(row);
+      }
+    }
+
+    function renderSettings(settings) {
+      latestSettings = settings;
+      const editable = Boolean(settings.editable);
+      if (!providerDirty) {
+        byId("provider").value = settings.provider || "ollama";
+        byId("provider-url").value = settings.base_url || "";
+        byId("provider-model").value = settings.model || "";
+        byId("provider-key").value = "";
+        byId("provider-key").placeholder = settings.api_key_configured
+          ? "A key is stored; blank keeps it for this URL"
+          : "Not configured";
+        byId("clear-provider-key").checked = false;
+      }
+      const remote = byId("provider").value === "openai-compatible";
+      byId("provider").disabled = !editable;
+      byId("provider-url").disabled = !editable || !remote;
+      byId("provider-url").required = remote;
+      byId("provider-model").disabled = !editable;
+      byId("provider-key").disabled = !editable || !remote;
+      byId("clear-provider-key").disabled = !editable || !remote || !settings.api_key_configured;
+      byId("save-provider").disabled = !editable;
+      byId("load-models").disabled = !editable;
+      byId("reset-provider").disabled = !editable;
+      byId("provider-note").textContent = settings.source === "environment"
+        ? "Controlled by BOSWELL_LLM_MODEL in the deployment environment; console changes are disabled."
+        : `Source: ${settings.source}. ${settings.api_key_configured ? "An API key is stored locally and is never sent back to this page." : "No API key is stored."} A remote provider receives assistant prompts and context.`;
+    }
+
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const results = await Promise.allSettled([
+          getJson("/admin/api/status"),
+          getJson("/admin/api/settings")
+        ]);
+        const server = results[0];
+        if (server.status === "fulfilled") {
+          setText("ready", server.value.ready);
+          setText("version", server.value.version);
+          setText("gpu", server.value.gpu);
+          renderJobs(server.value.recent);
+          byId("event-log").textContent = (server.value.log || []).slice(-30)
+            .map(([at, message]) => `${new Date(at * 1000).toLocaleTimeString()} ${message}`).join("\n") || "No events yet.";
+        } else {
+          setText("ready", `Status unavailable: ${server.reason.message}`);
+        }
+        const ai = server.status === "fulfilled" ? server.value.llm : null;
+        setText("ai-status", ai
+          ? (ai.available
+            ? (ai.provider === "openai-compatible"
+              ? `${ai.model} · OpenAI-compatible (checked per request)`
+              : `${ai.model}${ai.loaded ? " · loaded" : " · not loaded"}`)
+            : ai.reason)
+          : "Status unavailable");
+        const settings = results[1];
+        if (settings.status === "fulfilled") renderSettings(settings.value);
+        else setText("provider-note", `Settings unavailable: ${settings.reason.message}`);
+        setText("refresh-state", `Last checked ${new Date().toLocaleTimeString()} · refreshes every five seconds`);
+      } finally {
+        refreshing = false;
+      }
+    }
+
+    async function saveProvider() {
+      setText("provider-note", "Saving provider settings…");
+      try {
+        await getJson("/admin/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: byId("provider").value,
+            base_url: byId("provider-url").value.trim(),
+            model: byId("provider-model").value.trim(),
+            api_key: byId("provider-key").value,
+            clear_api_key: byId("clear-provider-key").checked
+          })
+        });
+        byId("provider-key").value = "";
+        providerDirty = false;
+        await refresh();
+        setText("provider-note", "Provider settings saved. New chat requests use this configuration.");
+      } catch (error) {
+        setText("provider-note", `Not saved: ${error.message}`);
+      }
+    }
+
+    async function loadModels() {
+      setText("provider-note", "Loading model IDs from the provider…");
+      try {
+        const result = await getJson("/admin/api/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: byId("provider").value,
+            base_url: byId("provider-url").value.trim(),
+            api_key: byId("provider-key").value
+          })
+        });
+        const list = byId("provider-model-ids");
+        list.replaceChildren();
+        for (const model of result.models || []) {
+          const option = document.createElement("option");
+          option.value = model;
+          list.append(option);
+        }
+        setText("provider-note", result.models.length
+          ? `${result.models.length} model IDs loaded. Choose one or enter an ID manually.`
+          : "No model IDs returned; enter the provider's model ID manually.");
+      } catch (error) {
+        setText("provider-note", `Model list unavailable: ${error.message}. Enter a model ID manually.`);
+      }
+    }
+
+    byId("provider-form").addEventListener("input", () => { providerDirty = true; });
+    byId("provider-form").addEventListener("change", () => {
+      providerDirty = true;
+      if (latestSettings) renderSettings(latestSettings);
+    });
+    byId("provider-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveProvider();
+    });
+    byId("load-models").addEventListener("click", loadModels);
+    byId("reset-provider").addEventListener("click", async () => {
+      try {
+        await getJson("/admin/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ llm_model: null })
+        });
+        providerDirty = false;
+        byId("provider-key").value = "";
+        await refresh();
+      } catch (error) {
+        setText("provider-note", `Reset failed: ${error.message}`);
+      }
+    });
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

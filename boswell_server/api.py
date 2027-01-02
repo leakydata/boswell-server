@@ -12,14 +12,17 @@
   GET  /v1/local/status            this computer only: what the terminal screen shows
 """
 import collections
+import os
 import re
 import time
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 
-from . import __version__, auth, backups as store, config
+from . import admin_access, __version__, auth, backups as store, config, llm
 from .audio import decode
 from .config import VOICE_MODELS
 from .pipeline import Engine
@@ -69,10 +72,17 @@ def gpu() -> str:
 
 
 app = FastAPI(title="Boswell Server", version=__version__)
-from .llm import router as llm_router  # noqa: E402  (AI on this computer: Ollama behind /v1/chat/completions)
+from .llm import router as llm_router  # noqa: E402  (local or OpenAI-compatible Home AI proxy)
 app.include_router(llm_router)
 from .media import router as media_router, key as media_key  # noqa: E402  (is a voice a TV? TypeSafe's Jev)
 app.include_router(media_router)
+
+
+def uvicorn_config(application, *, host: str, port: int, log_level: str):
+    """Keep Uvicorn from rewriting the socket peer before our proxy-aware checks run."""
+    import uvicorn
+
+    return uvicorn.Config(application, host=host, port=port, log_level=log_level, proxy_headers=False)
 
 
 def _key(authorization: str | None) -> dict:
@@ -88,7 +98,9 @@ def health():
     import torch
     return {"name": "Boswell Server", "version": __version__,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-            "voice_models": list(VOICE_MODELS), "asr": "parakeet-tdt-0.6b-v3", "diarization": "pyannote-community-1",
+            "voice_models": list(VOICE_MODELS),
+            "asr": f"{engine.remote_stt_model} (remote)" if engine.remote_stt_url else "parakeet-tdt-0.6b-v3",
+            "diarization": "pyannote-community-1",
             "backup": 2,   # 2: incremental backups (POST /v1/backup/start)
             "media": 1 if media_key() else 0}   # 1: POST /v1/media/judge answers (a TypeSafe key is set)
 
@@ -115,8 +127,184 @@ def local_status(request: Request):
     Recordings' names and phones' names are private, so nothing proxied or remote gets them."""
     if not from_this_computer(request):
         raise HTTPException(403, "only from this computer")
+    return _local_status_payload()
+
+
+def _local_status_payload() -> dict:
     return {"name": "Boswell Server", "version": __version__, "ready": state["ready"], "gpu": gpu(),
             "recent": list(recent), "log": list(log)}
+
+
+def _require_admin(request: Request) -> None:
+    if from_this_computer(request) or admin_access.remote_request_allowed(request):
+        return
+    raise HTTPException(403, "admin access is not allowed from this client")
+
+
+@app.middleware("http")
+async def admin_no_store(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/admin" or request.url.path.startswith("/admin/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _check_admin_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if not origin:
+        if from_this_computer(request):
+            return
+        raise HTTPException(403, "Origin header required for remote admin changes")
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        raise HTTPException(403, "same-origin request required")
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        raise HTTPException(403, "same-origin request required")
+    if (parsed.netloc != hosts[0] or parsed.path or parsed.query or parsed.fragment
+            or parsed.scheme not in {"http", "https"}):
+        raise HTTPException(403, "same-origin request required")
+    if not from_this_computer(request) and parsed.scheme != "https":
+        raise HTTPException(403, "same-origin request required")
+
+
+@app.get("/admin/api/status")
+async def admin_status(request: Request):
+    _require_admin(request)
+    response = _local_status_payload()
+    response["llm"] = await llm.llm_status()
+    return response
+
+
+def _admin_settings_payload() -> dict:
+    selected = llm.provider_selection()
+    return {
+        "provider": selected["provider"],
+        "base_url": selected["base_url"] if selected["provider"] == "openai-compatible" else "",
+        "model": selected["model"],
+        "source": selected["source"],
+        "editable": not bool(os.environ.get("BOSWELL_LLM_MODEL")),
+        "api_key_configured": bool(selected.get("api_key")),
+    }
+
+
+@app.get("/admin/api/settings")
+def admin_settings(request: Request):
+    _require_admin(request)
+    return _admin_settings_payload()
+
+
+@app.get("/admin/api/models")
+def admin_models(request: Request):
+    _require_admin(request)
+    try:
+        return {"models": llm.available_models()}
+    except Exception:
+        raise HTTPException(502, "model list unavailable; enter the provider's model ID manually")
+
+
+@app.post("/admin/api/models")
+def admin_models_for_provider(request: Request, body: dict = Body(...)):
+    _require_admin(request)
+    _check_admin_origin(request)
+    allowed = {"provider", "base_url", "api_key"}
+    if "provider" not in body or set(body) - allowed:
+        raise HTTPException(400, "expected provider, optional base URL and API key")
+    base_url = body.get("base_url", "")
+    api_key = body.get("api_key")
+    if not isinstance(base_url, str) or (api_key is not None and not isinstance(api_key, str)):
+        raise HTTPException(400, "invalid provider URL or API key")
+    try:
+        selected = llm._validated_provider_config({
+            "provider": body["provider"], "base_url": base_url, "api_key": api_key,
+        }, require_model=False)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    current = llm.provider_selection()
+    if not selected["api_key"] and current["provider"] == selected["provider"] and current["base_url"] == selected["base_url"]:
+        selected["api_key"] = current.get("api_key")
+    try:
+        return {"models": llm.available_models(selected)}
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except Exception:
+        raise HTTPException(502, "model list unavailable; enter the provider's model ID manually")
+
+
+@app.put("/admin/api/settings")
+def update_admin_settings(request: Request, body: dict = Body(...)):
+    _require_admin(request)
+    _check_admin_origin(request)
+    if set(body) == {"llm_model"}:
+        if os.environ.get("BOSWELL_LLM_MODEL"):
+            raise HTTPException(409, "the model is set by the deployment environment")
+        name = body["llm_model"]
+        if name is None:
+            llm.clear_dashboard_model()
+            model, source = llm.model_selection()
+            return {"llm_model": model, "source": source}
+        if not isinstance(name, str) or not name:
+            raise HTTPException(400, "llm_model must be an installed model name or null")
+        try:
+            installed = llm.installed_models()
+        except Exception:
+            raise HTTPException(503, "Ollama is unavailable; no setting was changed")
+        if name not in installed:
+            raise HTTPException(400, "choose a model already installed in Ollama")
+        llm.set_dashboard_model(name)
+        model, source = llm.model_selection()
+        return {"llm_model": model, "source": source}
+
+    allowed = {"provider", "base_url", "model", "api_key", "clear_api_key"}
+    if not {"provider", "model"} <= set(body) or set(body) - allowed:
+        raise HTTPException(400, "expected provider, model, optional base_url and API key controls")
+    if os.environ.get("BOSWELL_LLM_MODEL"):
+        raise HTTPException(409, "the model is set by the deployment environment")
+    provider = body["provider"]
+    base_url = body.get("base_url") or ""
+    api_key = body.get("api_key")
+    clear_key = body.get("clear_api_key", False)
+    if not isinstance(clear_key, bool) or (api_key is not None and not isinstance(api_key, str)):
+        raise HTTPException(400, "invalid API key setting")
+    if clear_key and api_key:
+        raise HTTPException(400, "provide a new API key or clear the saved key, not both")
+    try:
+        selected = llm._validated_provider_config({
+            "provider": provider, "base_url": base_url, "model": body["model"], "api_key": api_key,
+        })
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    provider = selected["provider"]
+    base_url = selected["base_url"]
+    current = llm.provider_selection()
+    if selected["api_key"]:
+        selected_key = api_key
+    elif clear_key:
+        selected_key = None
+    elif current["provider"] == provider and current["base_url"] == base_url:
+        selected_key = current.get("api_key")
+    else:
+        selected_key = None
+    try:
+        llm.set_dashboard_config({
+            "provider": provider,
+            "base_url": base_url,
+            "model": body["model"],
+            "api_key": selected_key,
+        })
+    except RuntimeError as error:
+        raise HTTPException(409, str(error))
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    return _admin_settings_payload()
+
+
+@app.get("/admin", include_in_schema=False)
+def admin_page(request: Request):
+    _require_admin(request)
+    page = Path(__file__).with_name("static") / "admin.html"
+    return FileResponse(page, media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v1/pair")
