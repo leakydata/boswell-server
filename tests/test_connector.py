@@ -278,7 +278,10 @@ def test_each_tool_answers(data):
     with pytest.raises(q.Refused):
         q.get_person(db, "Zed")
 
-    assert len(q.recent_conversations(db, days=10000)["conversations"]) == 3
+    # The query caps its window at 31 days. Anchor it to the synthetic October backup.
+    from unittest.mock import patch
+    with patch.object(q.time, 'time', return_value=T + 2 * 86400):
+        assert len(q.recent_conversations(db, days=31)["conversations"]) == 3
     todos = q.list_todos(db)["todos"]
     assert [t["text"] for t in todos] == ["Call the dentist"] and len(q.list_todos(db, True)["todos"]) == 2
     s = q.stats(db, "2026-10-07", "2026-10-08")
