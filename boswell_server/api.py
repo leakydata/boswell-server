@@ -75,6 +75,13 @@ from .media import router as media_router, key as media_key  # noqa: E402  (is a
 app.include_router(media_router)
 
 
+def uvicorn_config(application, *, host: str, port: int, log_level: str):
+    """Keep Uvicorn from rewriting the socket peer before our proxy-aware checks run."""
+    import uvicorn
+
+    return uvicorn.Config(application, host=host, port=port, log_level=log_level, proxy_headers=False)
+
+
 def _key(authorization: str | None) -> dict:
     token = authorization[7:] if authorization and authorization.startswith("Bearer ") else None
     phone = auth.check(token)

@@ -244,6 +244,88 @@ def test_forwarded_client_allowlist_requires_a_trusted_proxy():
     assert remote_proxy.get("/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 200
 
 
+def test_forwarded_client_allowlist_keeps_direct_loopback_access():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from boswell_server.cli import _app_with_client_allowlist
+
+    app = FastAPI()
+    app.add_api_route("/health", lambda: {"ok": True})
+    guarded = _app_with_client_allowlist(app, "192.0.2.1")
+
+    assert TestClient(guarded, client=("127.0.0.1", 50000)).get("/health").status_code == 200
+    assert TestClient(guarded, client=("::1", 50001)).get("/health").status_code == 200
+
+
+def test_allowlist_through_uvicorn_keeps_trusted_proxy_peer():
+    """Uvicorn's default proxy_headers rewrite would turn the proxy peer into the client and 403 allowlisted callers."""
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI, Request
+    from boswell_server import api
+    from boswell_server.cli import _app_with_client_allowlist
+
+    app = FastAPI()
+
+    @app.get("/health")
+    def health(request: Request):
+        return {"peer": request.client.host if request.client else None}
+
+    guarded = _app_with_client_allowlist(app, "192.0.2.1")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    # Default Uvicorn rewrites scope["client"] from X-Forwarded-For for any peer.
+    broken = uvicorn.Server(uvicorn.Config(guarded, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=broken.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.2)
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        broken.should_exit = True
+        raise AssertionError("uvicorn did not start")
+    assert httpx.get(f"http://127.0.0.1:{port}/health", headers={"x-forwarded-for": "192.0.2.1"}).status_code == 403
+    broken.should_exit = True
+    thread.join(timeout=2)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    config = api.uvicorn_config(guarded, host="127.0.0.1", port=port, log_level="warning")
+    assert config.proxy_headers is False
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.2)
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        raise AssertionError("uvicorn did not start")
+    direct = httpx.get(f"http://127.0.0.1:{port}/health")
+    forwarded = httpx.get(f"http://127.0.0.1:{port}/health", headers={"x-forwarded-for": "192.0.2.1"})
+    server.should_exit = True
+    thread.join(timeout=2)
+    assert direct.status_code == 200 and direct.json()["peer"] == "127.0.0.1"
+    assert forwarded.status_code == 200 and forwarded.json()["peer"] == "127.0.0.1"
+
+
 def test_fetch_models_can_skip_local_asr_for_remote_stt(monkeypatch):
     import sys
     from types import SimpleNamespace
