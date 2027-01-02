@@ -15,6 +15,66 @@ def test_warm_skips_local_asr_with_remote_stt(monkeypatch):
     assert loaded == ["speech", "diarizer", "voiceprinter"]
 
 
+@pytest.mark.parametrize("setting,enabled", [
+    (None, False), ("0", False), ("false", False),
+    ("1", True), ("true", True), ("YES", True),
+])
+def test_low_vram_opt_in(monkeypatch, setting, enabled):
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+    from boswell_server.pipeline import Engine
+
+    if setting is None:
+        monkeypatch.delenv("BOSWELL_LOW_VRAM", raising=False)
+    else:
+        monkeypatch.setenv("BOSWELL_LOW_VRAM", setting)
+    engine = Engine()
+    model = SimpleNamespace(segmentation_batch_size=32, embedding_batch_size=32, to=lambda device: None)
+    monkeypatch.setitem(sys.modules, "pyannote.audio", SimpleNamespace(
+        Pipeline=SimpleNamespace(from_pretrained=lambda name: model)))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        device=str, cuda=SimpleNamespace(is_available=lambda: True)))
+    pipeline = engine.diarizer()
+    assert pipeline.segmentation_batch_size == pipeline.embedding_batch_size == (2 if enabled else 32)
+
+    configs = []
+    engine._asr = SimpleNamespace(
+        cfg=OmegaConf.create({"decoding": {"greedy": {}}}),
+        change_decoding_strategy=lambda cfg, verbose: configs.append(cfg),
+    )
+    engine._boost(())
+    engine._boost(("example",))
+    expected = [False, False] if enabled else [None, None]
+    assert [c.greedy.get("use_cuda_graph_decoder") for c in configs] == expected
+
+    locked, analyze_blocked = [], []
+    probed = []
+
+    def loader(*args):
+        locked.append(engine.lock.locked())
+        # Analysis takes this same lock; with low-VRAM warm-up holding it, analyze must wait.
+        if enabled and not probed:
+            probed.append(True)
+
+            def rival():
+                analyze_blocked.append(not engine.lock.acquire(blocking=False))
+
+            t = threading.Thread(target=rival)
+            t.start()
+            t.join()
+        return None
+
+    for name in ("speech", "diarizer", "asr", "voiceprinter"):
+        monkeypatch.setattr(engine, name, loader)
+    engine.warm()
+    assert locked == [enabled] * 4
+    assert not engine.lock.locked()
+    if enabled:
+        assert analyze_blocked == [True]
+
+
 def test_words_follow_the_phone():
     from boswell_server.pipeline import words_from_tokens
     w = words_from_tokens([" So", " I", "'", "m", " g", "onna"], [0.5, 0.7, 0.8, 0.9, 1.0, 1.1], 3.0)

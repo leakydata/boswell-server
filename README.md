@@ -88,6 +88,16 @@ pyannote's diarization model is gated on Hugging Face: accept its terms and run
 `huggingface-cli login` once. [Tailscale](https://tailscale.com) on this computer and the
 phone lets the phone reach it from anywhere.
 
+### Optional: smaller GPUs
+
+If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`
+(`true` or `yes` also enable it). For an installed service, set `BOSWELL_LOW_VRAM=1`
+in its environment and restart it. This sets pyannote's segmentation and embedding
+batches to 2, disables NeMo decoder CUDA graphs, and keeps warm-up and clip analysis
+from loading models at the same time. Clips may take longer, especially during
+startup. Unset the variable or set it to `0` and restart to restore the defaults.
+No model changes or phone re-pairing are needed.
+
 ### Optional remote speech recognition
 
 Set `BOSWELL_STT_URL` to use an OpenAI-compatible `/v1/audio/transcriptions` endpoint instead of loading Boswell's local NeMo ASR model. `BOSWELL_STT_MODEL` selects the model (default: `parakeet-tdt-v3:0.6b`). By default, the provider must return word-level timestamps in `verbose_json`; responses without them are rejected. For providers that return only segment timestamps, set `BOSWELL_STT_SEGMENT_FALLBACK=1` to estimate word boundaries in proportion to each word's character count. These estimates are approximate, not forced alignment, and Boswell marks them in the engine description. The rest of the pipeline stays on this computer.
