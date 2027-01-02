@@ -48,7 +48,7 @@ MUSE_REDIRECTS = ("https://agent.meta.ai/api/hatch/oauth/callback", "https://mus
 REDIRECT_HOSTS = {"agent.meta.ai", "muse.ai"} | {h.strip().lower() for h in os.environ.get("BOSWELL_CONNECTOR_REDIRECT_HOSTS", "").split(",") if h.strip()}
 LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 # Client id metadata documents are read only from these hosts (nothing else is ever fetched).
-CIMD_HOSTS = {"agent.meta.ai", "muse.ai", "www.meta.ai", "meta.ai"}
+CIMD_HOSTS = {"agent.meta.ai", "hermesagent.com", "muse.ai", "www.meta.ai", "meta.ai"}
 PASS_FAILS_PER_IP, PASS_WINDOW_IP = 5, 900
 PASS_FAILS_ALL, PASS_WINDOW_ALL = 10, 3600
 SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]{1,64}")

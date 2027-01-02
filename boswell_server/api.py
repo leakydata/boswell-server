@@ -75,6 +75,13 @@ from .media import router as media_router, key as media_key  # noqa: E402  (is a
 app.include_router(media_router)
 
 
+def uvicorn_config(application, *, host: str, port: int, log_level: str):
+    """Keep Uvicorn from rewriting the socket peer before our proxy-aware checks run."""
+    import uvicorn
+
+    return uvicorn.Config(application, host=host, port=port, log_level=log_level, proxy_headers=False)
+
+
 def _key(authorization: str | None) -> dict:
     token = authorization[7:] if authorization and authorization.startswith("Bearer ") else None
     phone = auth.check(token)
@@ -88,7 +95,9 @@ def health():
     import torch
     return {"name": "Boswell Server", "version": __version__,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-            "voice_models": list(VOICE_MODELS), "asr": "parakeet-tdt-0.6b-v3", "diarization": "pyannote-community-1",
+            "voice_models": list(VOICE_MODELS),
+            "asr": f"{engine.remote_stt_model} (remote)" if engine.remote_stt_url else "parakeet-tdt-0.6b-v3",
+            "diarization": "pyannote-community-1",
             "backup": 2,   # 2: incremental backups (POST /v1/backup/start)
             "media": 1 if media_key() else 0}   # 1: POST /v1/media/judge answers (a TypeSafe key is set)
 

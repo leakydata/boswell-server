@@ -1,0 +1,29 @@
+# Rootless Quadlet: read-only backup access; separate writable connector state.
+[Unit]
+Description=Boswell MCP connector (read-only backup access)
+After=network-online.target boswell.service
+Wants=network-online.target boswell.service
+
+[Container]
+Image=localhost/boswell-server:latest
+ContainerName=boswell-connector
+Network=host
+UserNS=keep-id
+User=%U
+Environment=HOME=/data
+Environment=BOSWELL_SERVER_DATA=/data
+EnvironmentFile=%h/.config/boswell-connector.env
+Volume=%h/.local/share/boswell-server/backups:/data/backups:ro,Z
+# Writable only for the connector's index, OAuth state, and audit log.
+Volume=%h/.local/share/boswell-server/connector:/data/connector:rw,Z
+Exec=connector serve
+
+[Service]
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

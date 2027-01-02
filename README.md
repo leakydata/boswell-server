@@ -42,6 +42,24 @@ uv run boswell-server            # the terminal screen: press p to pair a phone
 uv run boswell-server serve      # or headless; then `boswell-server pair` for a code
 ```
 
+The processing dependencies and application run in the image. Persistent state and model caches live in a host directory; the host only needs Podman and networking. The container uses the host network so it can reach services bound to host loopback and so the host's Tailscale Serve can forward to Boswell. Set `BOSWELL_SERVER_URL` to the address the phone should use, since the container doesn't need the host's Tailscale CLI.
+
+```bash
+podman build -t localhost/boswell-server:latest -f Containerfile .
+mkdir -p ~/.config/containers/systemd ~/.local/share/boswell-server
+cp deploy/boswell.env.example ~/.config/boswell-server.env
+# Edit BOSWELL_SERVER_URL in ~/.config/boswell-server.env.
+cp deploy/boswell.container ~/.config/containers/systemd/boswell.container
+systemctl --user daemon-reload
+systemctl --user enable --now boswell.service
+podman exec -it boswell-server hf auth login
+podman exec boswell-server hf download pyannote/speaker-diarization-community-1
+podman exec boswell-server boswell-server fetch-models  # add --skip-asr only with remote STT configured
+systemctl --user restart boswell.service
+```
+
+The Quadlet runs rootless and stores data under `~/.local/share/boswell-server`. GPU access is optional and off by default, so the container runs on CPU unless you pass a device. With the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html) CDI specs installed, uncomment `AddDevice=nvidia.com/gpu=all` in `deploy/boswell.container` (or pass `--device nvidia.com/gpu=all` to `podman run`) and restart the unit. Set `BOSWELL_STT_URL` and `BOSWELL_STT_MODEL` in the environment file before starting to use remote recognition; `BOSWELL_STT_SEGMENT_FALLBACK=1` enables approximate word timing for segment-only providers. `BOSWELL_ALLOWED_CLIENT_IPS` optionally restricts proxied requests to a comma-separated IP allowlist; the client address is trusted only when the request comes from a proxy listed in `BOSWELL_TRUSTED_PROXY_IPS` (loopback by default). Direct loopback callers without a forwarded header stay allowed so the terminal status screen and local `curl` keep working. The container can call a host-local endpoint through its shared host network. `BOSWELL_SERVER_URL` can also be set for the non-container service.
+
 ### In the background
 
 ```bash
@@ -52,7 +70,7 @@ uv run boswell-server uninstall-service   # stops it and removes it
 `install-service` writes `~/.config/systemd/user/boswell-server.service` (this checkout's
 `.venv/bin/boswell-server serve`), enables and starts it, and turns on lingering
 (`loginctl enable-linger`) so it runs from boot without anyone logging in. `BOSWELL_PORT`,
-`BOSWELL_SERVER_DATA` and `BOSWELL_SERVER_MODELS`, if set, go into the unit. If the port is
+`BOSWELL_SERVER_URL`, `BOSWELL_SERVER_DATA` and `BOSWELL_SERVER_MODELS`, if set, go into the unit. If the port is
 already taken (say, by a server in a terminal), it's enabled but not started: stop the other one,
 then `systemctl --user start boswell-server`. Its log: `journalctl --user -u boswell-server -f`.
 `doctor` says whether it's installed and running.
@@ -69,6 +87,30 @@ this screen only; `q` closes the screen and leaves the server running.
 pyannote's diarization model is gated on Hugging Face: accept its terms and run
 `huggingface-cli login` once. [Tailscale](https://tailscale.com) on this computer and the
 phone lets the phone reach it from anywhere.
+
+### Optional: smaller GPUs
+
+If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`
+(`true` or `yes` also enable it). For an installed service, set `BOSWELL_LOW_VRAM=1`
+in its environment and restart it. This sets pyannote's segmentation and embedding
+batches to 2, disables NeMo decoder CUDA graphs, and keeps warm-up and clip analysis
+from loading models at the same time. Clips may take longer, especially during
+startup. Unset the variable or set it to `0` and restart to restore the defaults.
+No model changes or phone re-pairing are needed.
+
+### Optional remote speech recognition
+
+Set `BOSWELL_STT_URL` to use an OpenAI-compatible `/v1/audio/transcriptions` endpoint instead of loading Boswell's local NeMo ASR model. `BOSWELL_STT_MODEL` selects the model (default: `parakeet-tdt-v3:0.6b`). By default, the provider must return word-level timestamps in `verbose_json`; responses without them are rejected. For providers that return only segment timestamps, set `BOSWELL_STT_SEGMENT_FALLBACK=1` to estimate word boundaries in proportion to each word's character count. These estimates are approximate, not forced alignment, and Boswell marks them in the engine description. The rest of the pipeline stays on this computer.
+
+For a local OpenAI-compatible speech-recognition endpoint, adjust the URL and model name for your provider:
+
+```bash
+export BOSWELL_STT_URL=http://127.0.0.1:8000/v1/audio/transcriptions
+export BOSWELL_STT_MODEL=your-model
+export BOSWELL_STT_SEGMENT_FALLBACK=1
+```
+
+Set these before `install-service` so systemd receives them; rerun `install-service` to update an existing unit. With `BOSWELL_STT_URL` unset, existing local transcription is unchanged. A configured endpoint receives Omi audio, so use only a provider you trust; loopback keeps this example on the same computer.
 
 ### HTTPS
 
@@ -98,7 +140,27 @@ OpenRouter. Measured beside the speech models on a 24 GB RTX 4090:
 
 Settings: `BOSWELL_LLM_MODEL` (default `gemma4:e4b`), `BOSWELL_LLM_THINK` (`none`),
 `BOSWELL_LLM_KEEP_ALIVE` (how long the model stays loaded after an answer, `10m`),
-`BOSWELL_OLLAMA` (`http://127.0.0.1:11434`).
+`BOSWELL_OLLAMA` (`http://127.0.0.1:11434`). `BOSWELL_LLM_MODEL` can be any exact model name already installed in Ollama. Changing it does not download a model; tool-call support, output quality, memory use and speed vary by model.
+
+For a foreground server, set the model on the command:
+
+```bash
+BOSWELL_LLM_MODEL='your-installed-ollama-model' uv run boswell-server serve
+```
+
+For the native systemd user service, use the same prefix with `install-service` instead of `serve`:
+
+```bash
+BOSWELL_LLM_MODEL='your-installed-ollama-model' uv run boswell-server install-service
+```
+
+If that service was already running, restart it to apply the new setting:
+
+```bash
+systemctl --user restart boswell-server.service
+```
+
+For the container deployment, put `BOSWELL_LLM_MODEL=your-installed-ollama-model` in `~/.config/boswell-server.env` and restart `boswell.service`. Leave the variable unset to keep the default model.
 
 ### Spotting TV, video and radio
 
@@ -151,8 +213,9 @@ matches the voiceprints against its own people.
 
 ## The connector (an AI assistant reads your lifelog)
 
-A separate, **read-only** [MCP](https://modelcontextprotocol.io) server that lets an AI assistant in
-the cloud, such as Meta's Muse, read what Boswell has recorded. Muse runs in Meta's cloud, so with the
+A separate [MCP](https://modelcontextprotocol.io) server with **read-only tools** that lets an AI assistant in
+the cloud, such as Meta's Muse, read what Boswell has recorded. Backups are mounted read-only; a separate
+writable directory holds the connector's index, OAuth state, and audit log. Muse runs in Meta's cloud, so with the
 connector on, your transcripts leave the house for Meta every time Muse asks for them. It runs as its
 own process on `127.0.0.1:8770`, apart from the phone's server, and is public only while Tailscale
 Funnel passes it on.
@@ -187,6 +250,23 @@ token** instead. Five wrong passphrases from one address lock it out for 15 minu
 anywhere in an hour lock out everyone until the hour is up. Requests are rate-limited and kept small.
 Every tool call is written to an audit log: when, from where, which tool and arguments, and how much
 came back.
+
+**Connecting Hermes Agent.** Hermes uses the client-ID metadata document at
+`https://hermesagent.com/oauth/client-metadata.json`. The connector allows that exact HTTPS host in
+its client-metadata host allowlist, fetches the document without following redirects, and verifies
+that its `client_id` matches the requested identifier. Keep this allowlist explicit; do not fetch
+arbitrary client-provided metadata URLs.
+
+Add the connector in Hermes using its URL as reachable from the Hermes runtime:
+
+```bash
+hermes mcp add boswell --url https://<connector-host>/mcp --auth oauth
+```
+
+Approve the request on Boswell's approval page with the local passphrase. For headless or
+containerized Hermes clients, the browser must be able to reach the authorization endpoint and the
+OAuth loopback callback must return to Hermes. If a secure SSH tunnel is used, constrain forwarding
+to the required loopback destinations instead of exposing the connector or callback publicly.
 
 ```bash
 uv run boswell-server connector install-service    # systemd user service boswell-connector, on 127.0.0.1:8770
