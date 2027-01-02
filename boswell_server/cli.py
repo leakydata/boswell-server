@@ -111,6 +111,7 @@ def _app_with_client_allowlist(app, value: str, trusted_proxy_value: str = "127.
                     peer = None
                 forwarded = [value.decode("ascii", "ignore") for key, value in scope["headers"]
                              if key.lower() == b"x-forwarded-for"]
+                # Direct local callers (terminal status screen, curl) have no forwarded header.
                 permitted = peer is not None and peer.is_loopback and not forwarded
                 if not permitted:
                     try:

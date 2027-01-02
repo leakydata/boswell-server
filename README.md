@@ -58,7 +58,7 @@ podman exec boswell-server boswell-server fetch-models  # add --skip-asr only wi
 systemctl --user restart boswell.service
 ```
 
-The Quadlet runs rootless and stores data under `~/.local/share/boswell-server`. Set `BOSWELL_STT_URL` and `BOSWELL_STT_MODEL` in the environment file before starting to use remote recognition; `BOSWELL_STT_SEGMENT_FALLBACK=1` enables approximate word timing for segment-only providers. `BOSWELL_ALLOWED_CLIENT_IPS` optionally restricts proxied requests to a comma-separated IP allowlist; the client address is trusted only when the request comes from a proxy listed in `BOSWELL_TRUSTED_PROXY_IPS` (loopback by default). The container can call a host-local endpoint through its shared host network. `BOSWELL_SERVER_URL` can also be set for the non-container service.
+The Quadlet runs rootless and stores data under `~/.local/share/boswell-server`. GPU access is optional and off by default, so the container runs on CPU unless you pass a device. With the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html) CDI specs installed, uncomment `AddDevice=nvidia.com/gpu=all` in `deploy/boswell.container` (or pass `--device nvidia.com/gpu=all` to `podman run`) and restart the unit. Set `BOSWELL_STT_URL` and `BOSWELL_STT_MODEL` in the environment file before starting to use remote recognition; `BOSWELL_STT_SEGMENT_FALLBACK=1` enables approximate word timing for segment-only providers. `BOSWELL_ALLOWED_CLIENT_IPS` optionally restricts proxied requests to a comma-separated IP allowlist; the client address is trusted only when the request comes from a proxy listed in `BOSWELL_TRUSTED_PROXY_IPS` (loopback by default). Direct loopback callers without a forwarded header stay allowed so the terminal status screen and local `curl` keep working. The container can call a host-local endpoint through its shared host network. `BOSWELL_SERVER_URL` can also be set for the non-container service.
 
 ### In the background
 
@@ -87,6 +87,16 @@ this screen only; `q` closes the screen and leaves the server running.
 pyannote's diarization model is gated on Hugging Face: accept its terms and run
 `huggingface-cli login` once. [Tailscale](https://tailscale.com) on this computer and the
 phone lets the phone reach it from anywhere.
+
+### Optional: smaller GPUs
+
+If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`
+(`true` or `yes` also enable it). For an installed service, set `BOSWELL_LOW_VRAM=1`
+in its environment and restart it. This sets pyannote's segmentation and embedding
+batches to 2, disables NeMo decoder CUDA graphs, and keeps warm-up and clip analysis
+from loading models at the same time. Clips may take longer, especially during
+startup. Unset the variable or set it to `0` and restart to restore the defaults.
+No model changes or phone re-pairing are needed.
 
 ### Optional remote speech recognition
 
