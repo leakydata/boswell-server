@@ -171,7 +171,7 @@ class Engine:
 
     def __init__(self, asr_threads: int = 8, provider: str = "cuda"):
         self.lock = threading.Lock()
-        self.low_vram = os.getenv("BOSWELL_LOW_VRAM") == "1"
+        self.low_vram = os.getenv("BOSWELL_LOW_VRAM", "").lower() in {"1", "true", "yes"}
         self.provider = provider   # sherpa-onnx's CUDA build runs Parakeet and CED on the GPU
         self.asr_threads = asr_threads
         self._diar = self._asr = self._helper = None

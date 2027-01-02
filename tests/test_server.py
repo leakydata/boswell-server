@@ -4,9 +4,13 @@ import importlib
 import pytest
 
 
-@pytest.mark.parametrize("setting,enabled", [(None, False), ("0", False), ("1", True)])
+@pytest.mark.parametrize("setting,enabled", [
+    (None, False), ("0", False), ("false", False),
+    ("1", True), ("true", True), ("YES", True),
+])
 def test_low_vram_opt_in(monkeypatch, setting, enabled):
     import sys
+    import threading
     from types import SimpleNamespace
     from omegaconf import OmegaConf
     from boswell_server.pipeline import Engine
@@ -34,12 +38,30 @@ def test_low_vram_opt_in(monkeypatch, setting, enabled):
     expected = [False, False] if enabled else [None, None]
     assert [c.greedy.get("use_cuda_graph_decoder") for c in configs] == expected
 
-    locked = []
+    locked, analyze_blocked = [], []
+    probed = []
+
+    def loader(*args):
+        locked.append(engine.lock.locked())
+        # Analysis takes this same lock; with low-VRAM warm-up holding it, analyze must wait.
+        if enabled and not probed:
+            probed.append(True)
+
+            def rival():
+                analyze_blocked.append(not engine.lock.acquire(blocking=False))
+
+            t = threading.Thread(target=rival)
+            t.start()
+            t.join()
+        return None
+
     for name in ("speech", "diarizer", "asr", "voiceprinter"):
-        monkeypatch.setattr(engine, name, lambda *args: locked.append(engine.lock.locked()))
+        monkeypatch.setattr(engine, name, loader)
     engine.warm()
     assert locked == [enabled] * 4
     assert not engine.lock.locked()
+    if enabled:
+        assert analyze_blocked == [True]
 
 
 def test_words_follow_the_phone():

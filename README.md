@@ -72,12 +72,13 @@ phone lets the phone reach it from anywhere.
 
 ### Optional: smaller GPUs
 
-If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`.
-For an installed service, set `BOSWELL_LOW_VRAM=1` in its environment and restart it.
-This sets pyannote's segmentation and embedding batches to 2, disables NeMo decoder
-CUDA graphs, and keeps warm-up and clip analysis from loading models at the same time.
-Clips may take longer, especially during startup. Unset the variable or set it to `0`
-and restart to restore the defaults. No model changes or phone re-pairing are needed.
+If you run out of GPU memory, try `BOSWELL_LOW_VRAM=1 uv run boswell-server serve`
+(`true` or `yes` also enable it). For an installed service, set `BOSWELL_LOW_VRAM=1`
+in its environment and restart it. This sets pyannote's segmentation and embedding
+batches to 2, disables NeMo decoder CUDA graphs, and keeps warm-up and clip analysis
+from loading models at the same time. Clips may take longer, especially during
+startup. Unset the variable or set it to `0` and restart to restore the defaults.
+No model changes or phone re-pairing are needed.
 
 ### HTTPS
 
